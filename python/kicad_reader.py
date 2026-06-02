@@ -42,8 +42,10 @@ class KiCadReader:
     def __init__(self) -> None:
         self._board: Optional[pcbnew.BOARD] = None
         self._board_path: Optional[str] = None
+        self._board_mtime: Optional[float] = None
         self._sch: Optional[Any] = None
         self._sch_path: Optional[str] = None
+        self._sch_mtime: Optional[float] = None
         # Set by get_project_info; used as fallback when path is omitted.
         self._default_path: Optional[str] = None
         # Power net names parsed from the schematic (e.g. {"GND", "+3.3V"}).
@@ -56,16 +58,20 @@ class KiCadReader:
 
     def _board_for(self, path: str) -> pcbnew.BOARD:
         p = _resolve_path(path, ".kicad_pcb")
-        if self._board_path != p:
+        mtime = os.path.getmtime(p) if os.path.exists(p) else None
+        if self._board_path != p or self._board_mtime != mtime:
             self._board = pcbnew.LoadBoard(p)
             self._board_path = p
+            self._board_mtime = mtime
         return self._board  # type: ignore[return-value]
 
     def _sch_for(self, path: str) -> Any:
         p = _resolve_path(path, ".kicad_sch")
-        if self._sch_path != p:
+        mtime = os.path.getmtime(p) if os.path.exists(p) else None
+        if self._sch_path != p or self._sch_mtime != mtime:
             self._sch = Schematic(p)
             self._sch_path = p
+            self._sch_mtime = mtime
             self._power_nets = None  # invalidate cache on schematic change
         return self._sch
 
