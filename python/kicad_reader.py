@@ -121,6 +121,73 @@ class KiCadReader:
         self._power_nets = names
         return self._power_nets
 
+    @staticmethod
+    def _parse_sch_properties(sch_path: str) -> Dict[str, Dict[str, str]]:
+        """Parse .kicad_sch instance symbols and return {ref: {prop: value}}.
+
+        Reads directly from the file to bypass kicad-skip's unreliable
+        property access (Footprint is often read from lib_symbols instead of
+        the actual instance, returning the library default rather than the
+        user-edited value).
+        """
+        import re as _re
+        results: Dict[str, Dict[str, str]] = {}
+        try:
+            with open(sch_path, encoding="utf-8") as fh:
+                content = fh.read()
+        except Exception:
+            return results
+
+        _PROP_RE = _re.compile(r'\(property\s+"([^"]+)"\s+"([^"]*)"')
+        search_from = 0
+        while True:
+            # Instance symbols start with (symbol (lib_id "...") ...
+            # lib_symbols entries start with (symbol "name" ...) — skip those.
+            m = _re.search(r'\(symbol\s+\(lib_id\s+"', content[search_from:])
+            if not m:
+                break
+            block_start = search_from + m.start()
+
+            # Find end of block by counting parentheses.
+            depth = 0
+            j = block_start
+            block_end = -1
+            while j < len(content):
+                if content[j] == '(':
+                    depth += 1
+                elif content[j] == ')':
+                    depth -= 1
+                    if depth == 0:
+                        block_end = j + 1
+                        break
+                j += 1
+            if block_end == -1:
+                break
+            block = content[block_start:block_end]
+            search_from = block_end
+
+            ref_m = _re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
+            if not ref_m or ref_m.group(1).startswith("#"):
+                continue
+            sym_ref = ref_m.group(1)
+
+            props: Dict[str, str] = {}
+            for pm in _PROP_RE.finditer(block):
+                name, val = pm.group(1), pm.group(2)
+                if name not in props:
+                    props[name] = val
+
+            # Multi-unit components share a reference across several blocks.
+            # First non-empty value wins for each property.
+            if sym_ref not in results:
+                results[sym_ref] = props
+            else:
+                for k, v in props.items():
+                    if k not in results[sym_ref] or not results[sym_ref][k]:
+                        results[sym_ref][k] = v
+
+        return results
+
     def _kicad_cli(self) -> Optional[str]:
         import shutil
         candidates = ["kicad-cli"]
@@ -420,47 +487,43 @@ class KiCadReader:
         except Exception as e:
             return {"error": f"Failed to load schematic: {e}"}
 
+        # kicad-skip is used only to verify the symbol exists.
+        # Properties are read directly from the file because kicad-skip
+        # reads Footprint from lib_symbols (the embedded library snapshot)
+        # rather than the instance, so it returns the library default instead
+        # of the user-edited value.
+        found = False
         for sym in sch.symbol:
             try:
-                sym_ref = sym.property.Reference.value
+                if sym.property.Reference.value == ref:
+                    found = True
+                    break
             except Exception:
                 continue
-            if sym_ref != ref:
-                continue
+        if not found:
+            return {"error": f"Component '{ref}' not found in schematic. Use list_components for valid refs."}
 
-            info: Dict[str, Any] = {"ref": ref}
-            try:
-                info["value"] = sym.property.Value.value
-            except Exception:
-                pass
-            try:
-                info["footprint"] = sym.property.Footprint.value
-            except Exception:
-                pass
-            try:
-                info["datasheet"] = sym.property.Datasheet.value
-            except Exception:
-                pass
+        sch_file = _resolve_path(path, ".kicad_sch")
+        all_props = self._parse_sch_properties(sch_file)
+        props = all_props.get(ref, {})
 
-            # Collect any extra custom properties
-            extras: Dict[str, str] = {}
-            skip_keys = {"Reference", "Value", "Footprint", "Datasheet"}
-            try:
-                for prop in sym.property:
-                    key = prop.name if hasattr(prop, "name") else str(prop)
-                    if key not in skip_keys:
-                        extras[key] = prop.value if hasattr(prop, "value") else str(prop)
-            except Exception:
-                pass
-            if extras:
-                info["properties"] = extras
+        info: Dict[str, Any] = {"ref": ref}
+        if "Value" in props:
+            info["value"] = props["Value"]
+        if props.get("Footprint"):
+            info["footprint"] = props["Footprint"]
+        if props.get("Datasheet"):
+            info["datasheet"] = props["Datasheet"]
 
-            info["note"] = (
-                "Schematic data only — pin-to-net connections require .kicad_pcb path."
-            )
-            return info
+        skip_keys = {"Reference", "Value", "Footprint", "Datasheet"}
+        extras = {k: v for k, v in props.items() if k not in skip_keys and v}
+        if extras:
+            info["properties"] = extras
 
-        return {"error": f"Component '{ref}' not found in schematic. Use list_components for valid refs."}
+        info["note"] = (
+            "Schematic data only — pin-to-net connections require .kicad_pcb path."
+        )
+        return info
 
     def list_net_names(self, params: Dict) -> Dict:
         path = self._require_path(params)
